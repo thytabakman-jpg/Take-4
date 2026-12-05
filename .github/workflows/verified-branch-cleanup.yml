@@ -1,0 +1,72 @@
+name: Remove verified retired branch names
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: read
+concurrency:
+  group: verified-retired-branch-cleanup
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main' && github.repository == 'thytabakman-jpg/Take-4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Preserve history and atomically remove only reviewed refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cd "$work"
+          gh auth setup-git --hostname github.com
+          git init --quiet
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          cat > expected <<'EXPECTED'
+          1f4609ca99e992315b2705e28af38588335654a6 refs/heads/ic/endogenous-work-generator-v1
+          7daac32c778a55dba7d8ebf21584929b13739b1a refs/heads/improvecore/full-corpus-placement-audit-20260926
+          ffdddccddafc5db5ef8415b26e0dc343920c9a25 refs/heads/improvecore/orphan-accounting-110
+          ceddeb5fd1f486f0726700da904a618b23cc138c refs/heads/map-ingestion-run-001
+          42e4789c6aa62ef28fc33b0c9f281e4843bed10c refs/heads/privacy-private-repos-auth
+          2911bf6cbba9dc486280c5f8b7175b7fa3f5d45c refs/heads/recovery/full-git-bundle-20260929
+          689623b2a49b5ed13028da783e9376ef7c3b731a refs/heads/repair/take4-kernel-optimized-validation-20261016
+          947d74b877f33af508e34aaf2adb5fbaa7de1f90 refs/heads/retire-verified-experiment
+          657d34de7aca47fb00e8dd9e579121dccaf2a286 refs/heads/take5-successor-lab
+          517a94da8e01acc4c20a29413831d2bfa0f4ef08 refs/heads/zero-request-full-corpus-001
+          EXPECTED
+          sort -o expected expected
+          git ls-remote --heads origin | awk '$2 != "refs/heads/main" {print $1, $2}' | sort > actual
+          if [ ! -s actual ]; then
+            test "$(git ls-remote --heads origin | awk '{print $2}')" = refs/heads/main
+            echo "Already complete: only main remains." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          diff -u expected actual
+          git fetch --quiet --no-tags origin '+refs/heads/*:refs/remotes/origin/*'
+          git merge-base --is-ancestor 6172302ad9db1f90063581a09988db1bf4f6b3c2 refs/remotes/origin/main
+          test "$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq 'length' | awk '{n+=$1} END {print n+0}')" = 0
+          leases=()
+          deletes=()
+          while read -r sha ref; do
+            name="${ref#refs/heads/}"
+            git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+            test "$(git rev-parse "refs/remotes/origin/$name")" = "$sha"
+            # Detect local live links or explicit configuration using an old ref.
+            if git grep -n -F -e "/tree/$name" -e "/blob/$name" -e "$ref" -e "ref: $name" -e "branch: $name" refs/remotes/origin/main -- . ':(exclude).github/workflows/verified-branch-cleanup.yml'; then
+              echo "Blocked: current main refers to $name" >&2
+              exit 1
+            else
+              code=$?
+              test "$code" = 1
+            fi
+            leases+=("--force-with-lease=$ref:$sha")
+            deletes+=(":$ref")
+          done < expected
+          git ls-remote --heads origin | awk '$2 != "refs/heads/main" {print $1, $2}' | sort > actual
+          diff -u expected actual
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$(git rev-parse refs/remotes/origin/main)"
+          git push --atomic "${leases[@]}" origin "${deletes[@]}"
+          test "$(git ls-remote --heads origin | awk '{print $2}')" = refs/heads/main
+          echo "SUCCESS: 10 reviewed original branch tips are reachable in main; only main remains." >> "$GITHUB_STEP_SUMMARY"
